@@ -1,0 +1,73 @@
+# Unrealistic-Alpha 450M — Stage 2 Annealing (~10B tokens cooldown -> 100B total, LR decay -> 0)
+# Uses cleanest CC-BY textbooks + permissive Python + math subset
+
+model:
+  type: llama
+  max_seq_len: 2048
+  hidden_dim: 1024
+  intermediate_dim: 3968
+  num_layers: 26
+  num_heads: 8
+  num_kv_heads: 4
+  tie_word_embeddings: true
+  flash_attention_block_size: null  # Kaggle TPU VM libtpu is older than JAX Pallas 1-month check
+  rope:
+    type: default
+    theta: 100000.0
+
+data:
+  tokenizer: "DoctorJhatka/unrealistic-alpha-450m-tokenizer"
+  cache_dir: "data_cache/stage2"
+  block_cross_document_attention: true
+  components:
+    main:
+      source:
+        type: url
+        train_urls:
+          # 32 shards * ~312.5M tokens/shard = ~10B tokens (generated via --output-type text --tokens-per-shard 312500000)
+          - "hf://datasets/DoctorJhatka/unrealistic-alpha-60b/stage2/stage2_shard_{00000..00031}.jsonl.zst"
+        validation_urls:
+          - "hf://datasets/DoctorJhatka/unrealistic-alpha-60b/stage2/stage2_val.jsonl.zst"
+  train_weights:
+    main: 1.0
+
+optimizer:
+  type: muonH
+  learning_rate: 0.025
+  adam_lr: 6.0e-4
+  momentum: 0.95
+  nesterov: true
+  backend_steps: 5
+  weight_decay: 0.0
+  beta1: 0.9
+  beta2: 0.95
+  epsilon: 1.0e-8
+  muon_epsilon: 1.0e-8
+  max_grad_norm: 1.0
+  # Stage 2 WSD cooldown: decay linearly to 0 over the 10B annealing window
+  lr_schedule: "linear"
+  warmup: 0
+  decay: 1.0
+  min_lr_ratio: 0.0
+
+trainer:
+  seed: 1337
+  mp: "p=f32,c=bfloat16"
+  distributed:
+    # Single-host Kaggle TPU v5e-8 has no metadata.google.internal server
+    initialize_jax_distributed: false
+  train_batch_size: 256
+  per_device_parallelism: 8  # 8 seqs/chip (proven safe on 16GB TPU v5e-8; 4x grad accum)
+  num_train_steps: 19073  # ~10B tokens @ 524,288 tokens/step
+  steps_per_eval: 250
+  max_eval_batches: 64
+  checkpointer:
+    base_path: "checkpoints/stage2"
+    append_run_id_to_base_path: false
+    save_interval: 20m
+    keep:
+      - every: 500
+  tracker:
+    type: wandb
+    project: "unrealistic-alpha-450m"
+    tags: ["stage2-anneal", "muonH", "tpu-v5e-8", "cc0-ccby"]

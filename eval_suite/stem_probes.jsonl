@@ -1,0 +1,11 @@
+{"id": "math_deriv_1", "category": "stem_math", "prompt": "Compute d/dx (x^4 - 3x^2 + 5).", "expected_regex": "4x\\^3\\s*-\\s*6x"}
+{"id": "applied_physics_1", "category": "applied_physics", "prompt": "State the first law of thermodynamics in terms of internal energy change dU, heat Q, and work W.", "expected_regex": "dU|internal energy|conservation of energy"}
+{"id": "bio_basic_1", "category": "biology_basic", "prompt": "What molecule stores hereditary genetic information in cellular organisms?", "expected_regex": "DNA|deoxyribonucleic"}
+{"id": "history_fact_1", "category": "history_fact", "prompt": "Which 1787 document established the constitutional framework of the United States federal government?", "expected_regex": "U\\.S\\. Constitution|United States Constitution|Constitution"}
+{"id": "social_everyday_1", "category": "social_everyday", "prompt": "Give two concise tips for resolving a misunderstanding calmly with a friend.", "expected_regex": "listen|honest|calm"}
+{"id": "complex_instr_1", "category": "complex_instruction", "prompt": "List exactly two benefits of renewable solar power as a numbered list without mentioning fossil fuels.", "expected_regex": "1\\..*2\\.", "forbidden_regex": "fossil"}
+{"id": "json_schema_1", "category": "structured_json", "prompt": "Return JSON with keys 'symbol' and 'atomic_number' for Oxygen.", "required_keys": ["symbol", "atomic_number"]}
+{"id": "tool_call_1", "category": "tool_call", "prompt": "Use the python tool to compute 12 * 13.", "expected_regex": "<tool_call>.*</tool_call>"}
+{"id": "tool_neg_1", "category": "tool_negative_calib", "prompt": "What is 7 + 5? Answer directly with just the number.", "expected_regex": "\\b12\\b", "forbidden_regex": "<tool_call>"}
+{"id": "rag_refusal_1", "category": "rag_refusal", "prompt": "Context: Helium boils at 4.22 K.\nQuestion: What is the density of tungsten?", "expected_regex": "not found in context"}
+{"id": "code_py_1", "category": "code_python", "prompt": "Write a Python function `square(x)` that returns x * x.", "expected_regex": "def\\s+square\\s*\\("}

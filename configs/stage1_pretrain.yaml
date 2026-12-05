@@ -1,0 +1,77 @@
+# Unrealistic-Alpha 450M — Stage 1 Pretraining (~90B tokens on Kaggle TPU v5e-8; 100B total w/ Stage 2)
+# Exact parameter count: 449,106,944 (tied embeddings, all matrix dims % 128 == 0)
+
+model:
+  type: llama
+  max_seq_len: 2048
+  hidden_dim: 1024
+  intermediate_dim: 3968
+  num_layers: 26
+  num_heads: 8
+  num_kv_heads: 4
+  tie_word_embeddings: true
+  flash_attention_block_size: null  # Kaggle TPU VM libtpu is older than JAX Pallas 1-month check
+  rope:
+    type: default
+    theta: 100000.0
+
+data:
+  tokenizer: "DoctorJhatka/unrealistic-alpha-450m-tokenizer"
+  cache_dir: "data_cache/stage1"
+  block_cross_document_attention: true
+  components:
+    main:
+      source:
+        type: url
+        train_urls:
+          # 225 shards * 400M tokens/shard = 90B tokens (generated via --output-type text --tokens-per-shard 400000000)
+          - "hf://datasets/DoctorJhatka/unrealistic-alpha-60b/stage1/stage1_shard_{00000..00224}.jsonl.zst"
+        validation_urls:
+          - "hf://datasets/DoctorJhatka/unrealistic-alpha-60b/stage1/stage1_val.jsonl.zst"
+  train_weights:
+    main: 1.0
+
+optimizer:
+  type: muonH
+  learning_rate: 0.025
+  adam_lr: 6.0e-4
+  momentum: 0.95
+  nesterov: true
+  backend_steps: 5
+  weight_decay: 0.0
+  beta1: 0.9
+  beta2: 0.95
+  epsilon: 1.0e-8
+  muon_epsilon: 1.0e-8
+  max_grad_norm: 1.0
+  # Warmup-Stable-Decay (WSD): Stage 1 holds the stable plateau; Stage 2 decays to 0
+  lr_schedule: "linear"
+  warmup: 2000
+  decay: 0.0
+  min_lr_ratio: 1.0
+
+trainer:
+  seed: 42
+  mp: "p=f32,c=bfloat16"
+  distributed:
+    # Single-host Kaggle TPU v5e-8 has no metadata.google.internal server
+    initialize_jax_distributed: false
+  # 256 sequences * 2048 tokens = 524,288 global tokens/step across 8 TPU v5e chips (32 seq/chip)
+  train_batch_size: 256
+  per_device_parallelism: 8  # 8 seqs/chip (proven safe on 16GB TPU v5e-8; 4x grad accum)
+  num_train_steps: 171661  # 171,661 * 524,288 = ~90.0B tokens
+  steps_per_eval: 500
+  max_eval_batches: 64
+  checkpointer:
+    base_path: "checkpoints/stage1"
+    append_run_id_to_base_path: false
+    save_interval: 30m
+    keep:
+      - every: 500
+        until: 19073
+      - every: 2500
+        until: null
+  tracker:
+    type: wandb
+    project: "unrealistic-alpha-450m"
+    tags: ["stage1", "muonH", "tpu-v5e-8", "cc0-ccby"]

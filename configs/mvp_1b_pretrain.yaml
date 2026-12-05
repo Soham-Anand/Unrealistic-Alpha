@@ -1,0 +1,73 @@
+# Unrealistic-Alpha 450M — 1B-Token MVP Pilot (Kaggle TPU v5e-8)
+# Purpose: Verify MuonH loss curve, throughput, WSD decay, and eval progression on 1B tokens (~1,908 steps)
+# before committing 3–4 weeks to the full 60B-token production run.
+
+model:
+  type: llama
+  max_seq_len: 2048
+  hidden_dim: 1024
+  intermediate_dim: 3968
+  num_layers: 26
+  num_heads: 8
+  num_kv_heads: 4
+  tie_word_embeddings: true
+  flash_attention_block_size: null  # Kaggle TPU VM libtpu is older than JAX Pallas 1-month check
+  rope:
+    type: default
+    theta: 10000.0
+
+data:
+  tokenizer: "DoctorJhatka/unrealistic-alpha-450m-tokenizer"
+  cache_dir: "data_cache/mvp_1b"
+  block_cross_document_attention: true
+  components:
+    main:
+      source:
+        type: url
+        train_urls:
+          - "hf://datasets/DoctorJhatka/unrealistic-alpha-60b/mvp_1b/stage1_shard_{00000..00007}.jsonl.zst"
+        validation_urls:
+          - "hf://datasets/DoctorJhatka/unrealistic-alpha-60b/mvp_1b/stage1_val.jsonl.zst"
+  train_weights:
+    main: 1.0
+
+optimizer:
+  type: muonH
+  learning_rate: 0.025
+  adam_lr: 6.0e-4
+  momentum: 0.95
+  nesterov: true
+  backend_steps: 5
+  weight_decay: 0.0
+  beta1: 0.9
+  beta2: 0.95
+  epsilon: 1.0e-8
+  muon_epsilon: 1.0e-8
+  max_grad_norm: 1.0
+  # Compact WSD schedule over 1B tokens: 10% warmup, 80% stable plateau, 10% linear decay
+  lr_schedule: "linear"
+  warmup: 0.10
+  decay: 0.10
+  min_lr_ratio: 0.0
+
+trainer:
+  seed: 42
+  mp: "p=f32,c=bfloat16"
+  distributed:
+    # Single-host Kaggle TPU v5e-8 has no metadata.google.internal server
+    initialize_jax_distributed: false
+  train_batch_size: 256
+  per_device_parallelism: 8  # 8 seqs/chip (proven safe on 16GB TPU v5e-8; 4x grad accum)
+  num_train_steps: 1908  # 1,908 * 524,288 = 1.0003B tokens
+  steps_per_eval: 200
+  max_eval_batches: 32
+  checkpointer:
+    base_path: "checkpoints/mvp_1b"
+    append_run_id_to_base_path: false
+    save_interval: 20m
+    keep:
+      - every: 500
+  tracker:
+    type: wandb
+    project: "unrealistic-alpha-450m"
+    tags: ["mvp-1b", "muonH", "tpu-v5e-8", "cc0-ccby"]
