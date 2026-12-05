@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import os
 import random
+import resource
+import sys
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -203,6 +206,19 @@ def _iter_smoke_documents(sources: tuple[SourceSpec, ...], seed: int) -> Iterato
         yield src, text, meta
 
 
+def _rss_mb() -> float:
+    """Return current process peak/resident RSS in megabytes across Linux and macOS."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return rss / (1024.0 * 1024.0) if sys.platform == "darwin" else rss / 1024.0
+
+
 def _iter_hf_documents(
     sources: tuple[SourceSpec, ...],
     seed: int,
@@ -214,8 +230,10 @@ def _iter_hf_documents(
 
     iterators: list[list[Any]] = []
     for idx, src in enumerate(sources):
-        ds = load_hf_source_stream(src, seed=seed + idx, buffer_size=256)
+        ds = load_hf_source_stream(src, seed=seed + idx, buffer_size=32)
         iterators.append([src, iter(ds), idx, 1])
+    print(f"[data_prep] Initialized {len(iterators)} streaming sources (stage={stage}, rss={_rss_mb():.0f}MB)")
+    gc.collect()
 
     rng = random.Random(seed)
     weights = [(s.stage2_weight if stage == "stage2" and s.stage2_weight is not None else s.weight) for s, _, _, _ in iterators]
@@ -234,14 +252,16 @@ def _iter_hf_documents(
         try:
             row = next(it)
         except StopIteration:
+            print(f"[data_prep] Source '{src.name}' finished epoch {epoch}/{max_epochs}")
             if epoch < max_epochs:
                 next_epoch = epoch + 1
-                reloaded = load_hf_source_stream(src, seed=seed + src_idx + next_epoch * 1009, buffer_size=256)
+                reloaded = load_hf_source_stream(src, seed=seed + src_idx + next_epoch * 1009, buffer_size=32)
                 iterators[chosen_idx][1] = iter(reloaded)
                 iterators[chosen_idx][3] = next_epoch
                 continue
             iterators.pop(chosen_idx)
             weights.pop(chosen_idx)
+            gc.collect()
             continue
         yield src, extract_source_text(row, src), row
 
@@ -356,13 +376,16 @@ def build_shards(
         manifest_path = output_dir / "data_manifest.jsonl"
         doc_seq = 0
         shard_tokens = 0
+        next_log_tokens = 25_000_000
 
         def _flush_text_batch() -> None:
-            nonlocal text_batch, shard_idx, shard_tokens
+            nonlocal text_batch, shard_idx, shard_tokens, next_log_tokens
             shard_name = f"{stage}_shard_{shard_idx:05d}.jsonl.zst"
             out_path = output_dir / shard_name
+            num_docs = len(text_batch)
+            flushed_tokens = shard_tokens
             digest = write_text_jsonl_zst_shard(text_batch, out_path)
-            tracker.record_shard(shard_name, num_sequences=len(text_batch), num_tokens=shard_tokens, sha256=digest)
+            tracker.record_shard(shard_name, num_sequences=num_docs, num_tokens=flushed_tokens, sha256=digest)
             if api and push_to_hub:
                 _upload_file_with_retry(
                     api,
@@ -377,10 +400,16 @@ def build_shards(
             written_paths.append(out_path)
             text_batch = []
             shard_tokens = 0
+            next_log_tokens = 25_000_000
             shard_idx += 1
+            gc.collect()
+            print(
+                f"[data_prep] Flushed {shard_name}: {num_docs:,} docs, "
+                f"{flushed_tokens:,} tokens (total={total_packed_tokens:,}, rss={_rss_mb():.0f}MB)"
+            )
 
         def _process_pending_docs(pending: list[tuple[SourceSpec, str, dict[str, Any]]], mf: Any) -> bool:
-            nonlocal doc_seq, total_packed_tokens, shard_tokens
+            nonlocal doc_seq, total_packed_tokens, shard_tokens, next_log_tokens
             if not pending:
                 return False
             encodings = tok.encode_batch([item[1] for item in pending])
@@ -400,6 +429,13 @@ def build_shards(
                 text_batch.append({"text": p_text, "source": p_src.name, "license": doc_lic})
                 total_packed_tokens += doc_tokens
                 shard_tokens += doc_tokens
+                if shard_tokens >= next_log_tokens:
+                    target_str = f"{tokens_per_shard:,}" if tokens_per_shard else str(sequences_per_shard)
+                    print(
+                        f"[data_prep] Progress shard_{shard_idx:05d}: {shard_tokens:,}/{target_str} tokens "
+                        f"({doc_seq:,} docs, rss={_rss_mb():.0f}MB)"
+                    )
+                    next_log_tokens += 25_000_000
                 shard_full = (
                     shard_tokens >= tokens_per_shard
                     if tokens_per_shard is not None

@@ -19,7 +19,7 @@ Every matrix dimension is a multiple of **128** for maximum TPU v5e MXU throughp
 ## 2. Repository Layout
 
 - [pyproject.toml](pyproject.toml) — Package definition (`sympy` included) & optional `[data]`, `[swh]`, `[tpu]`, `[eval]`, `[dev]` extras.
-- [src/unrealistic_alpha/config.py](src/unrealistic_alpha/config.py) — Model spec, exact parameter counter, OpenStax ordered chapter extraction, and audited 28-source Stage 1/2 registry.
+- [src/unrealistic_alpha/config.py](src/unrealistic_alpha/config.py) — Model spec, exact parameter counter, OpenStax ordered chapter extraction, and audited 30-source Stage 1/2 registry.
 - [src/unrealistic_alpha/math_synth.py](src/unrealistic_alpha/math_synth.py) — First-party `Apache-2.0` `SymPy`/`SciPy` math derivations, `<tool_call>` trajectories, DPO pairs, and negative direct-answer calibration.
 - [src/unrealistic_alpha/provenance.py](src/unrealistic_alpha/provenance.py) — Strict non-SA/non-NC license allowlist (`require_all`), Biology cap, NASA/OpenStax/DPI gates, extended provenance ledger, and `DATA_PROVENANCE.md` generator.
 - [src/unrealistic_alpha/tokenizer.py](src/unrealistic_alpha/tokenizer.py) — Custom 49,152-vocab Byte-Level BPE trainer with single-digit (`0-9`) splitting and domain efficiency metrics (`ua-train-tokenizer`).

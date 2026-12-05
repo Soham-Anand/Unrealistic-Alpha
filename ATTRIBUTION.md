@@ -14,7 +14,9 @@ Unrealistic-Alpha (`unrealistic-alpha-450m` and `unrealistic-alpha-450m-tokenize
 |---|---|---|
 | `EleutherAI/proof-pile-2` (`algebraic-stack`) | `MIT` / `Apache-2.0` / `BSD` (per-repo `detected_licenses` enforced) | Symbolic math & formal proof code (`SymPy`, `Lean`, `Coq`, `Isabelle`, `Sage`) |
 | First-party `SymPy`/`SciPy` generator (`math_synth.py`) | `Apache-2.0` (first-party) | Pure & applied math derivations, `<tool_call>` Python traces & negative calibration |
-| `common-pile/stackv2_edu_filtered` | `MIT` / `Apache-2.0` / `BSD` / `CC0-1.0` / `Unlicense` | Educational Python, C++, Rust, SQL, Markdown |
+| `common-pile/stackv2_edu_filtered` | `MIT` / `Apache-2.0` / `BSD` / `CC0-1.0` / `Unlicense` | Educational Python, JS/TS, C, C++, C#, Rust, Java, Swift, SQL, Go, Shell, PHP, Markdown |
+| `common-pile/stackv2` (`documents/*.gz`) | Blue Oak Permissive (`MIT` / `Apache-2.0` / `BSD` / `CC0-1.0` / `ISC` / `Unlicense`) | Real-world Web Dev (`HTML`, `CSS`, `SCSS`, `TSX`, `JS`, `TS`), `Assembly`, `C`/`C++`/`C#`/`Rust`/`Java`/`Swift`/`Python` (`is_generated`/`is_vendor` excluded) |
+| `common-pile/stackv2_html_filtered` | `MIT` / `Apache-2.0` / `BSD` / `CC0-1.0` / `Unlicense` | Clean Web Dev `HTML` documents |
 | `common-pile/github_archive_filtered` | `MIT` / `BSD` / `Apache-2.0` | Permissive software issues & PR debugging dialogue |
 | `common-pile/python_enhancement_proposals` | `Public Domain` | Python technical design specifications |
 | `PleIAs/US-PD-Newspapers` | `CC0-1.0` (Library of Congress Chronicling America, 1690–1963) | Primary-source historical reporting |

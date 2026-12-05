@@ -317,6 +317,8 @@ def passes_text_quality(
         lic = meta.get("license") or meta.get("detected_licenses") or meta.get("licenses")
         if not is_permissive_license(lic):
             return False, "non_permissive_code_license"
+        if meta.get("is_generated") is True or meta.get("is_vendor") is True:
+            return False, "generated_or_vendor_code"
         lang = meta.get("language")
         if lang and str(lang) not in TARGET_CODE_LANGUAGES:
             return False, "excluded_code_language"

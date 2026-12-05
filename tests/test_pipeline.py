@@ -51,10 +51,11 @@ def test_model_spec_450m_and_tpu_alignment() -> None:
     counts = DEFAULT_MODEL_SPEC.count_parameters()
     assert counts["lm_head"] == 0  # Tied embeddings
     assert 445_000_000 <= counts["total"] <= 455_000_000
-    assert len(STAGE1_SOURCES) == 28
+    assert len(STAGE1_SOURCES) == 30
     assert abs(sum(s.weight for s in STAGE1_SOURCES) - 1.0) < 1e-9
     stage2_sum = sum((s.stage2_weight if s.stage2_weight is not None else s.weight) for s in STAGE1_SOURCES if s.annealing)
     assert abs(stage2_sum - 1.0) < 1e-9
+    assert abs(sum(s.weight for s in STAGE1_SOURCES if s.bucket == "code") - 0.25) < 1e-9
     buckets = {s.bucket for s in STAGE1_SOURCES}
     assert buckets == {"math", "science_bio", "code", "history", "social_inst"}
     banned_names = {"comma_v0_1", "ultrachat_200k", "youtube_commons", "cosmopedia_stories", "cosmopedia_math"}
@@ -99,17 +100,26 @@ def test_youtube_commons_stackv2_edu_and_arxiv_gates() -> None:
     assert not ok_bad
     assert reason_bad in {"low_punctuation", "missing_mixed_case"}
 
-    ok_code, _ = passes_text_quality(
-        "def add(a: int, b: int) -> int:\n    return a + b\n" * 3,
+    for code_lang in ("Python", "JavaScript", "TypeScript", "HTML", "CSS", "C", "C++", "C#", "Rust", "Java", "Swift", "Assembly"):
+        ok_code, code_reason = passes_text_quality(
+            "def add(a: int, b: int) -> int:\n    return a + b\n" * 3,
+            quality_filter="stackv2_edu",
+            metadata={"metadata": {"license": "Apache-2.0", "language": code_lang}},
+        )
+        assert ok_code, f"{code_lang} failed: {code_reason}"
+
+    bad_gen, gen_reason = passes_text_quality(
+        "var x = 1; " * 20,
         quality_filter="stackv2_edu",
-        metadata={"metadata": {"license": "Apache-2.0", "language": "Python"}},
+        metadata={"metadata": {"license": "MIT", "language": "JavaScript", "is_generated": True}},
     )
-    assert ok_code
+    assert not bad_gen
+    assert gen_reason == "generated_or_vendor_code"
 
     bad_lang, lang_reason = passes_text_quality(
-        "def add(a: int, b: int) -> int:\n    return a + b\n" * 3,
+        "IDENTIFICATION DIVISION. PROGRAM-ID. HELLO. " * 3,
         quality_filter="stackv2_edu",
-        metadata={"metadata": {"license": "MIT", "language": "PHP"}},
+        metadata={"metadata": {"license": "MIT", "language": "COBOL"}},
     )
     assert not bad_lang
     assert lang_reason == "excluded_code_language"
