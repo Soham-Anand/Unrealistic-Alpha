@@ -39,6 +39,8 @@ jobs:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       HUGGING_FACE_HUB_TOKEN: ${{ secrets.HF_TOKEN }}
       PYTHONUNBUFFERED: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      MALLOC_ARENA_MAX: "2"
 
     steps:
       - name: Verify HF_TOKEN secret is set
@@ -123,6 +125,7 @@ jobs:
             .venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('DoctorJhatka/unrealistic-alpha-450m-tokenizer', local_dir='artifacts/tokenizer')"
           fi
 
+          free -h
           .venv/bin/python -m unrealistic_alpha.data_prep \
             --tokenizer artifacts/tokenizer/tokenizer.json \
             --output-dir "/tmp/shards_${SHARD_START}" \
