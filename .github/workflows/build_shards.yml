@@ -1,0 +1,140 @@
+name: Build Training Shards (100B Pipeline)
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage_mode:
+        description: "Dataset stage to build"
+        required: true
+        default: "stage1"
+        type: choice
+        options:
+          - stage1
+          - stage2
+      batch_start:
+        description: "Starting shard index for this 4-job batch (Stage 1 has 00000..00011 done -> start at 12)"
+        required: true
+        default: "12"
+        type: string
+      shards_per_job:
+        description: "Shards per parallel runner (7 shards x 400M tok ~ 4.5h, safely under 6h GitHub limit)"
+        required: true
+        default: "7"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  pack-shards:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        worker: [0, 1, 2, 3]
+
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HUGGING_FACE_HUB_TOKEN: ${{ secrets.HF_TOKEN }}
+
+    steps:
+      - name: Verify HF_TOKEN secret is set
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::Missing HF_TOKEN secret! Add HF_TOKEN under Repo Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Checkout Unrealistic-Alpha
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 & uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install unrealistic-alpha[data]
+        run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python -e ".[data]"
+
+      - name: Run unit test sanity check
+        run: |
+          uv pip install --python .venv/bin/python pytest nbformat
+          .venv/bin/python -m pytest tests/ -q
+
+      - name: Compute shard slice & stagger startup
+        id: slice
+        run: |
+          STAGE_MODE="${{ github.event.inputs.stage_mode }}"
+          BATCH_START="${{ github.event.inputs.batch_start }}"
+          PER_JOB="${{ github.event.inputs.shards_per_job }}"
+          WORKER="${{ matrix.worker }}"
+
+          SHARD_START=$(( BATCH_START + WORKER * PER_JOB ))
+          if [ "$STAGE_MODE" = "stage2" ]; then
+            TOTAL_SHARDS=32
+            TOKENS_PER_SHARD=312500000
+          else
+            TOTAL_SHARDS=225
+            TOKENS_PER_SHARD=400000000
+          fi
+
+          if [ "$SHARD_START" -ge "$TOTAL_SHARDS" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Worker $WORKER shard_start=$SHARD_START >= $TOTAL_SHARDS; skipping."
+            exit 0
+          fi
+
+          REMAINING=$(( TOTAL_SHARDS - SHARD_START ))
+          if [ "$REMAINING" -lt "$PER_JOB" ]; then
+            MAX_SHARDS="$REMAINING"
+          else
+            MAX_SHARDS="$PER_JOB"
+          fi
+
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "stage=$STAGE_MODE" >> "$GITHUB_OUTPUT"
+          echo "shard_start=$SHARD_START" >> "$GITHUB_OUTPUT"
+          echo "max_shards=$MAX_SHARDS" >> "$GITHUB_OUTPUT"
+          echo "tokens_per_shard=$TOKENS_PER_SHARD" >> "$GITHUB_OUTPUT"
+          echo "Worker $WORKER: stage=$STAGE_MODE shard_start=$SHARD_START max_shards=$MAX_SHARDS"
+
+          sleep $(( WORKER * 35 ))
+
+      - name: Stream, filter, pack & upload shards to private HF repo
+        if: steps.slice.outputs.skip != 'true'
+        run: |
+          STAGE="${{ steps.slice.outputs.stage }}"
+          SHARD_START="${{ steps.slice.outputs.shard_start }}"
+          MAX_SHARDS="${{ steps.slice.outputs.max_shards }}"
+          TOKENS_PER_SHARD="${{ steps.slice.outputs.tokens_per_shard }}"
+
+          VAL_ARGS=""
+          if [ "$SHARD_START" -eq 0 ]; then
+            VAL_ARGS="--val-output /tmp/shards/${STAGE}_val.jsonl.zst --val-max-docs 2048"
+          fi
+
+          if [ ! -f artifacts/tokenizer/tokenizer.json ]; then
+            .venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('DoctorJhatka/unrealistic-alpha-450m-tokenizer', local_dir='artifacts/tokenizer')"
+          fi
+
+          .venv/bin/python -m unrealistic_alpha.data_prep \
+            --tokenizer artifacts/tokenizer/tokenizer.json \
+            --output-dir "/tmp/shards_${SHARD_START}" \
+            --stage "$STAGE" \
+            --mode hf \
+            --output-type text \
+            --tokens-per-shard "$TOKENS_PER_SHARD" \
+            --shard-start "$SHARD_START" \
+            --max-shards "$MAX_SHARDS" \
+            --seed $(( 42 + SHARD_START )) \
+            --split-role train \
+            --holdout-mod 200 \
+            $VAL_ARGS \
+            --format jsonl.zst \
+            --push-to-hub DoctorJhatka/unrealistic-alpha-60b \
+            --hub-subdir "$STAGE" \
+            --delete-after-upload
