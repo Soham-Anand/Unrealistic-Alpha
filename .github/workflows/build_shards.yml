@@ -50,19 +50,20 @@ jobs:
       - name: Checkout Unrealistic-Alpha
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12 & uv
-        uses: astral-sh/setup-uv@v5
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install unrealistic-alpha[data]
         run: |
-          uv venv .venv
-          uv pip install --python .venv/bin/python -e ".[data]"
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -e ".[data]"
 
       - name: Run unit test sanity check
         run: |
-          uv pip install --python .venv/bin/python pytest nbformat
+          .venv/bin/python -m pip install pytest nbformat
           .venv/bin/python -m pytest tests/ -q
 
       - name: Compute shard slice & stagger startup
