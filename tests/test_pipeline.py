@@ -723,3 +723,110 @@ def test_configs_and_notebooks_valid() -> None:
         for cell in nb_obj.cells:
             src = "".join(cell.get("source", []))
             assert not re.search(r"^\s*(import jax|from jax)\b", src, re.M), f"{tpu_nb} imports jax directly in parent kernel"
+
+
+def test_queue_planner_and_circuit_breaker() -> None:
+    from types import SimpleNamespace
+    from unrealistic_alpha.queue_planner import (
+        compute_missing_shard_slices,
+        dispatch_next_wave_if_needed,
+        plan_hf_queue_wave,
+    )
+
+    slices = compute_missing_shard_slices(set(range(40)), stage="stage1", shards_per_job=7, max_workers=4, has_val_file=True)
+    assert [(s["shard_start"], s["max_shards"]) for s in slices] == [(40, 7), (47, 7), (54, 7), (61, 7)]
+    assert all(not s["build_val"] for s in slices)
+
+    gap_slices = compute_missing_shard_slices(
+        set(range(40)) | {42, 43, 44},
+        stage="stage1",
+        shards_per_job=7,
+        max_workers=4,
+        has_val_file=False,
+    )
+    assert [(s["shard_start"], s["max_shards"]) for s in gap_slices] == [(40, 2), (45, 7), (52, 7), (59, 7)]
+    assert gap_slices[0]["build_val"] is True
+
+    class _FakeApi:
+        def __init__(self, tree_map: dict[str, list[str]]) -> None:
+            self.tree_map = tree_map
+
+        def list_repo_tree(self, repo_id: str, path_in_repo: str = "", **_: object):
+            if path_in_repo not in self.tree_map:
+                raise RuntimeError("404 Entry Not Found")
+            return [SimpleNamespace(rfilename=f"{path_in_repo}/{name}") for name in self.tree_map[path_in_repo]]
+
+    # Stage 1 full -> automatically advances to Stage 2 and requests stage2_val build
+    api_s2 = _FakeApi({"stage1": [f"stage1_shard_{i:05d}.jsonl.zst" for i in range(225)] + ["stage1_val.jsonl.zst"]})
+    plan_s2 = plan_hf_queue_wave("org/repo", stage_mode="auto", api=api_s2)
+    assert not plan_s2["done"]
+    assert plan_s2["stage"] == "stage2"
+    assert [(s["shard_start"], s["max_shards"]) for s in plan_s2["slices"]] == [(0, 7), (7, 7), (14, 7), (21, 7)]
+    assert plan_s2["slices"][0]["build_val"] is True
+
+    # Both complete -> done=True with safe non-empty dummy matrix
+    api_done = _FakeApi(
+        {
+            "stage1": [f"stage1_shard_{i:05d}.jsonl.zst" for i in range(225)] + ["stage1_val.jsonl.zst"],
+            "stage2": [f"stage2_shard_{i:05d}.jsonl.zst" for i in range(32)] + ["stage2_val.jsonl.zst"],
+        }
+    )
+    plan_done = plan_hf_queue_wave("org/repo", stage_mode="auto", api=api_done)
+    assert plan_done["done"] is True
+    assert json.loads(plan_done["matrix_json"]) == {"include": [{"worker": 0, "skip": True}]}
+
+    # Circuit breaker: 0 progress raises instead of infinite loop
+    api_stalled = _FakeApi({"stage1": [f"stage1_shard_{i:05d}.jsonl.zst" for i in range(40)] + ["stage1_val.jsonl.zst"]})
+    try:
+        dispatch_next_wave_if_needed(
+            repo_id="org/repo",
+            before_total=40,
+            stage_mode="auto",
+            shards_per_job=7,
+            max_workers=4,
+            max_waves=5,
+            github_repo="Soham-Anand/Unrealistic-Alpha",
+            gh_token="tok",
+            api=api_stalled,
+        )
+        raise AssertionError("Expected circuit breaker RuntimeError")
+    except RuntimeError as exc:
+        assert "Circuit breaker" in str(exc)
+
+    # Progress made -> dispatches HTTP 204 with decremented max_waves
+    api_progressed = _FakeApi({"stage1": [f"stage1_shard_{i:05d}.jsonl.zst" for i in range(68)] + ["stage1_val.jsonl.zst"]})
+    seen_req: dict[str, Any] = {}
+
+    class _FakeResp:
+        status = 204
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    def _fake_opener(req):
+        seen_req["url"] = req.full_url
+        seen_req["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeResp()
+
+    res = dispatch_next_wave_if_needed(
+        repo_id="org/repo",
+        before_total=40,
+        stage_mode="auto",
+        shards_per_job=7,
+        max_workers=4,
+        max_waves=10,
+        github_repo="Soham-Anand/Unrealistic-Alpha",
+        gh_token="tok",
+        api=api_progressed,
+        opener=_fake_opener,
+    )
+    assert res["action"] == "dispatched"
+    assert res["remaining_max_waves"] == "9"
+    assert seen_req["body"]["inputs"]["max_waves"] == "9"
+    assert seen_req["body"]["inputs"]["auto_continue"] is True
+
+    wf_yaml = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "build_shards.yml").read_text(encoding="utf-8"))
+    assert "plan" in wf_yaml["jobs"] and "pack-shards" in wf_yaml["jobs"] and "enqueue-next" in wf_yaml["jobs"]
