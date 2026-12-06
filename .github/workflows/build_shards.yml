@@ -4,44 +4,56 @@ on:
   workflow_dispatch:
     inputs:
       stage_mode:
-        description: "Dataset stage to build"
+        description: "Dataset stage (auto finishes Stage 1 then Stage 2)"
         required: true
-        default: "stage1"
+        default: "auto"
         type: choice
         options:
+          - auto
           - stage1
           - stage2
       batch_start:
-        description: "Starting shard index for this 4-job batch (Stage 1 has 00000..00011 done -> start at 12)"
-        required: true
-        default: "12"
+        description: "Optional shard start floor (leave blank to auto-detect next missing shards from HF)"
+        required: false
+        default: ""
         type: string
       shards_per_job:
-        description: "Shards per parallel runner (7 shards x 400M tok ~ 4.5h, safely under 6h GitHub limit)"
+        description: "Shards per parallel runner (7 shards x 400M tok ~ 4h, safely under 6h GitHub limit)"
         required: true
         default: "7"
+        type: string
+      auto_continue:
+        description: "Automatically enqueue the next wave once this wave uploads shards"
+        required: true
+        default: true
+        type: boolean
+      max_waves:
+        description: "Safety budget: max automatic waves remaining (7 Stage 1 + 2 Stage 2 left -> 10)"
+        required: true
+        default: "10"
         type: string
 
 permissions:
   contents: read
+  actions: write
+
+concurrency:
+  group: shard-builder-queue
+  cancel-in-progress: false
 
 jobs:
-  pack-shards:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix:
-        worker: [0, 1, 2, 3]
-
+    timeout-minutes: 10
+    outputs:
+      done: ${{ steps.calc.outputs.done }}
+      stage: ${{ steps.calc.outputs.stage }}
+      total_existing_all: ${{ steps.calc.outputs.total_existing_all }}
+      matrix_json: ${{ steps.calc.outputs.matrix_json }}
     env:
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       HUGGING_FACE_HUB_TOKEN: ${{ secrets.HF_TOKEN }}
       PYTHONUNBUFFERED: "1"
-      TOKENIZERS_PARALLELISM: "false"
-      MALLOC_ARENA_MAX: "2"
-
     steps:
       - name: Verify HF_TOKEN secret is set
         run: |
@@ -52,73 +64,91 @@ jobs:
 
       - name: Checkout Unrealistic-Alpha
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      - name: Compute next shard wave from Hugging Face
+        id: calc
+        run: |
+          python -m pip install -q huggingface-hub
+          PYTHONPATH=src python -m unrealistic_alpha.queue_planner \
+            --repo-id DoctorJhatka/unrealistic-alpha-60b \
+            --stage-mode "${{ inputs.stage_mode }}" \
+            --shards-per-job "${{ inputs.shards_per_job }}" \
+            --max-workers 4 \
+            --batch-start "${{ inputs.batch_start }}" \
+            --github-output "$GITHUB_OUTPUT"
+
+  pack-shards:
+    needs: [plan]
+    if: needs.plan.outputs.done != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJson(needs.plan.outputs.matrix_json) }}
+
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HUGGING_FACE_HUB_TOKEN: ${{ secrets.HF_TOKEN }}
+      PYTHONUNBUFFERED: "1"
+      TOKENIZERS_PARALLELISM: "false"
+      MALLOC_ARENA_MAX: "2"
+
+    steps:
+      - name: Checkout Unrealistic-Alpha
+        if: matrix.skip != true
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python 3.12
+        if: matrix.skip != true
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install unrealistic-alpha[data]
+        if: matrix.skip != true
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --upgrade pip
           .venv/bin/python -m pip install -e ".[data]"
 
       - name: Run unit test sanity check
+        if: matrix.skip != true
         run: |
           .venv/bin/python -m pip install pytest nbformat
           .venv/bin/python -m pytest tests/ -q
 
-      - name: Compute shard slice & stagger startup
-        id: slice
+      - name: Stagger startup across parallel workers
+        if: matrix.skip != true
         run: |
-          STAGE_MODE="${{ github.event.inputs.stage_mode }}"
-          BATCH_START="${{ github.event.inputs.batch_start }}"
-          PER_JOB="${{ github.event.inputs.shards_per_job }}"
-          WORKER="${{ matrix.worker }}"
-
-          SHARD_START=$(( BATCH_START + WORKER * PER_JOB ))
-          if [ "$STAGE_MODE" = "stage2" ]; then
-            TOTAL_SHARDS=32
-            TOKENS_PER_SHARD=312500000
-          else
-            TOTAL_SHARDS=225
-            TOKENS_PER_SHARD=400000000
-          fi
-
-          if [ "$SHARD_START" -ge "$TOTAL_SHARDS" ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "Worker $WORKER shard_start=$SHARD_START >= $TOTAL_SHARDS; skipping."
-            exit 0
-          fi
-
-          REMAINING=$(( TOTAL_SHARDS - SHARD_START ))
-          if [ "$REMAINING" -lt "$PER_JOB" ]; then
-            MAX_SHARDS="$REMAINING"
-          else
-            MAX_SHARDS="$PER_JOB"
-          fi
-
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-          echo "stage=$STAGE_MODE" >> "$GITHUB_OUTPUT"
-          echo "shard_start=$SHARD_START" >> "$GITHUB_OUTPUT"
-          echo "max_shards=$MAX_SHARDS" >> "$GITHUB_OUTPUT"
-          echo "tokens_per_shard=$TOKENS_PER_SHARD" >> "$GITHUB_OUTPUT"
-          echo "Worker $WORKER: stage=$STAGE_MODE shard_start=$SHARD_START max_shards=$MAX_SHARDS"
-
-          sleep $(( WORKER * 35 ))
+          echo "Worker ${{ matrix.worker }}: stage=${{ matrix.stage }} shard_start=${{ matrix.shard_start }} max_shards=${{ matrix.max_shards }} build_val=${{ matrix.build_val }}"
+          sleep $(( ${{ matrix.worker }} * 35 ))
 
       - name: Stream, filter, pack & upload shards to private HF repo
-        if: steps.slice.outputs.skip != 'true'
+        if: matrix.skip != true
         run: |
-          STAGE="${{ steps.slice.outputs.stage }}"
-          SHARD_START="${{ steps.slice.outputs.shard_start }}"
-          MAX_SHARDS="${{ steps.slice.outputs.max_shards }}"
-          TOKENS_PER_SHARD="${{ steps.slice.outputs.tokens_per_shard }}"
+          STAGE="${{ matrix.stage }}"
+          SHARD_START="${{ matrix.shard_start }}"
+          MAX_SHARDS="${{ matrix.max_shards }}"
+          TOKENS_PER_SHARD="${{ matrix.tokens_per_shard }}"
 
           VAL_ARGS=""
-          if [ "$SHARD_START" -eq 0 ]; then
-            VAL_ARGS="--val-output /tmp/shards/${STAGE}_val.jsonl.zst --val-max-docs 2048"
+          if [ "${{ matrix.build_val }}" = "true" ]; then
+            VAL_ARGS="--val-output /tmp/shards_${SHARD_START}/${STAGE}_val.jsonl.zst --val-max-docs 2048"
+          fi
+
+          SEED_OFFSET=0
+          if [ "$STAGE" = "stage2" ]; then
+            SEED_OFFSET=10000
           fi
 
           if [ ! -f artifacts/tokenizer/tokenizer.json ]; then
@@ -135,7 +165,7 @@ jobs:
             --tokens-per-shard "$TOKENS_PER_SHARD" \
             --shard-start "$SHARD_START" \
             --max-shards "$MAX_SHARDS" \
-            --seed $(( 42 + SHARD_START )) \
+            --seed $(( 42 + SEED_OFFSET + SHARD_START )) \
             --split-role train \
             --holdout-mod 200 \
             $VAL_ARGS \
@@ -143,3 +173,38 @@ jobs:
             --push-to-hub DoctorJhatka/unrealistic-alpha-60b \
             --hub-subdir "$STAGE" \
             --delete-after-upload
+
+  enqueue-next:
+    needs: [plan, pack-shards]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.done != 'true' && inputs.auto_continue }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HUGGING_FACE_HUB_TOKEN: ${{ secrets.HF_TOKEN }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BEFORE_TOTAL: ${{ needs.plan.outputs.total_existing_all }}
+      STAGE_MODE: ${{ inputs.stage_mode }}
+      SHARDS_PER_JOB: ${{ inputs.shards_per_job }}
+      MAX_WAVES: ${{ inputs.max_waves }}
+    steps:
+      - name: Checkout Unrealistic-Alpha
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify progress & dispatch next wave
+        run: |
+          python -m pip install -q huggingface-hub
+          PYTHONPATH=src python -m unrealistic_alpha.queue_planner \
+            --repo-id DoctorJhatka/unrealistic-alpha-60b \
+            --stage-mode "$STAGE_MODE" \
+            --shards-per-job "$SHARDS_PER_JOB" \
+            --max-workers 4 \
+            --enqueue-after-before-total "$BEFORE_TOTAL" \
+            --max-waves "$MAX_WAVES"
