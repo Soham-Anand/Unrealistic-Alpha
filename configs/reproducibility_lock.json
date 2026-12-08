@@ -1,0 +1,48 @@
+{
+  "git_commit": "779f4b88b9cd4b9b64f6c86cb32bd05095958922",
+  "hf_dataset": {
+    "repo_id": "DoctorJhatka/unrealistic-alpha-60b",
+    "revision_sha": "7ff617bd7fa6d2b13a2d57da71a308f60690a748",
+    "stage1_shards": 225,
+    "stage2_shards": 32,
+    "license_audit_docs": 107169067,
+    "license_audit_violations": 0
+  },
+  "hf_tokenizer": {
+    "repo_id": "DoctorJhatka/unrealistic-alpha-450m-tokenizer",
+    "revision_sha": "0c47ff8007f9f71332815a299bbd00d716bd27ad",
+    "vocab_size": 49152
+  },
+  "model_spec": {
+    "name": "unrealistic-alpha-450m",
+    "vocab_size": 49152,
+    "seq_len": 2048,
+    "hidden_dim": 1024,
+    "intermediate_dim": 3968,
+    "num_layers": 26,
+    "num_heads": 8,
+    "num_kv_heads": 4,
+    "rope_theta": 100000.0,
+    "rms_norm_eps": 1e-05,
+    "tie_word_embeddings": true,
+    "dtype": "bfloat16",
+    "head_dim": 128,
+    "parameter_breakdown": {
+      "embeddings": 50331648,
+      "lm_head": 0,
+      "attention_total": 81788928,
+      "mlp_total": 316932096,
+      "norms_total": 54272,
+      "total": 449106944
+    }
+  },
+  "config_sha256": {
+    "configs/stage1_pretrain.yaml": "637e4ec8d16d220323555ea0548baf1e9305ec6c1ad1c90736441c1814579e73",
+    "configs/stage2_anneal.yaml": "5117b0d1b54f9c79319d7b894b8d1ff423dbbebf0040da546e7e3691fb05615f",
+    "src/unrealistic_alpha/config.py": "89592b1b872529a7e5132bfa28fc3c69b07eddea3fae6098173b7408e60dadfe"
+  },
+  "training_seeds": {
+    "stage1": 42,
+    "stage2": 1337
+  }
+}
