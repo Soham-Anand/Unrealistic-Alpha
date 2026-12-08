@@ -1,0 +1,119 @@
+name: Audit 100B Dataset Licenses
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_id:
+        description: "Hugging Face dataset repo ID to stream-audit"
+        required: true
+        default: "DoctorJhatka/unrealistic-alpha-60b"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [0, 1, 2, 3]
+
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      HUGGING_FACE_HUB_TOKEN: ${{ secrets.HF_TOKEN }}
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout Unrealistic-Alpha
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install audit dependencies
+        run: python -m pip install -q huggingface-hub zstandard pyyaml
+
+      - name: Stream-audit shards and manifests
+        run: |
+          PYTHONPATH=src python -m unrealistic_alpha.license_audit \
+            --hf-repo "${{ inputs.repo_id }}" \
+            --worker-index "${{ matrix.worker }}" \
+            --num-workers 4 \
+            --out-json "audit_worker_${{ matrix.worker }}.json"
+
+      - name: Upload worker audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-worker-${{ matrix.worker }}
+          path: audit_worker_${{ matrix.worker }}.json
+          if-no-files-found: ignore
+
+  summarize:
+    needs: [audit]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download worker reports
+        uses: actions/download-artifact@v4
+        with:
+          path: reports
+
+      - name: Aggregate license audit summary
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+
+          files = sorted(Path("reports").rglob("audit_worker_*.json"))
+          shards = 0
+          manifests = 0
+          manifest_docs = 0
+          docs = 0
+          chars = 0
+          violations = []
+          lics = Counter()
+          sources = Counter()
+          passed = len(files) == 4
+
+          for f in files:
+              d = json.loads(f.read_text(encoding="utf-8"))
+              shards += d.get("shards_checked", 0)
+              manifests += d.get("manifests_checked", 0)
+              manifest_docs += d.get("manifest_docs", 0)
+              docs += d.get("total_docs", 0)
+              chars += d.get("total_chars", 0)
+              passed = passed and bool(d.get("passed"))
+              violations.extend(d.get("violations", []))
+              lics.update(d.get("license_counts", {}))
+              sources.update(d.get("source_counts", {}))
+
+          lines = [
+              f"## 100B License Audit — {'PASSED ✅' if passed else 'FAILED ❌'}",
+              f"- **Shards checked:** {shards} | **Manifests checked:** {manifests} ({manifest_docs:,} manifest rows)",
+              f"- **Total shard docs audited:** {docs:,} ({chars:,} chars)",
+              f"- **Violations:** {len(violations)}",
+              "",
+              "### License Breakdown",
+              "| License | Docs |",
+              "|---|---:|",
+          ]
+          for k, v in lics.most_common():
+              lines.append(f"| `{k}` | {v:,} |")
+          summary = "\n".join(lines) + "\n"
+          print(summary)
+          with open(Path(os.environ["GITHUB_STEP_SUMMARY"]), "a", encoding="utf-8") as sf:
+              sf.write(summary)
+          if not passed:
+              raise SystemExit(1)
+          PY
