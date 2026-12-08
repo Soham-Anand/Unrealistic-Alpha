@@ -830,3 +830,15 @@ def test_queue_planner_and_circuit_breaker() -> None:
 
     wf_yaml = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "build_shards.yml").read_text(encoding="utf-8"))
     assert "plan" in wf_yaml["jobs"] and "pack-shards" in wf_yaml["jobs"] and "enqueue-next" in wf_yaml["jobs"]
+
+    audit_yaml = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "audit_licenses.yml").read_text(encoding="utf-8"))
+    assert "audit" in audit_yaml["jobs"] and "summarize" in audit_yaml["jobs"]
+
+    from unrealistic_alpha.license_audit import audit_shard_record
+
+    ok_rec, reason_ok = audit_shard_record({"text": "Hello world", "source": "dpi_non_sa", "license": "CC-BY-4.0"}, "s.jsonl.zst", 1)
+    assert ok_rec and reason_ok == "ok"
+    bad_rec, reason_bad = audit_shard_record({"text": "Copied SA", "source": "dpi_non_sa", "license": "CC-BY-SA-4.0"}, "s.jsonl.zst", 2)
+    assert not bad_rec and "invalid_license" in reason_bad
+    dual_rec, _ = audit_shard_record({"text": "def f(): return 1", "source": "stackv2_broad", "license": "MIT, GPL-3.0"}, "s.jsonl.zst", 3)
+    assert dual_rec
