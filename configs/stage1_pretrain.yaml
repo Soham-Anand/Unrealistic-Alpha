@@ -72,6 +72,5 @@ trainer:
       - every: 2500
         until: null
   tracker:
-    type: wandb
-    project: "unrealistic-alpha-450m"
-    tags: ["stage1", "muonH", "tpu-v5e-8", "cc0-ccby"]
+    type: tensorboard
+    logdir: "logs/stage1"

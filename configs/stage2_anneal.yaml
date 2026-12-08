@@ -68,6 +68,5 @@ trainer:
     keep:
       - every: 500
   tracker:
-    type: wandb
-    project: "unrealistic-alpha-450m"
-    tags: ["stage2-anneal", "muonH", "tpu-v5e-8", "cc0-ccby"]
+    type: tensorboard
+    logdir: "logs/stage2"
