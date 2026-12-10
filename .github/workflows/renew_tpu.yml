@@ -57,7 +57,17 @@ jobs:
 
       - name: Check Kaggle status & HF step progress, renew if COMPLETE
         run: |
-          STATUS_OUT=$(kaggle kernels status "$KERNEL_ID")
+          if [[ "${KAGGLE_KEY:-}" == KGAT_* ]]; then
+            export KAGGLE_API_TOKEN="$KAGGLE_KEY"
+            unset KAGGLE_KEY
+            unset KAGGLE_USERNAME
+          fi
+
+          if ! STATUS_OUT=$(kaggle kernels status "$KERNEL_ID" 2>&1); then
+            echo "$STATUS_OUT"
+            echo "::error::Failed to query Kaggle kernel status for $KERNEL_ID."
+            exit 1
+          fi
           echo "$STATUS_OUT"
 
           if echo "$STATUS_OUT" | grep -qE "RUNNING|QUEUED"; then
@@ -67,6 +77,11 @@ jobs:
 
           if echo "$STATUS_OUT" | grep -qE "ERROR|CANCELLED"; then
             echo "::error::Circuit breaker: Kaggle kernel status is ERROR/CANCELLED. Inspect logs before renewing."
+            exit 1
+          fi
+
+          if ! echo "$STATUS_OUT" | grep -q "COMPLETE"; then
+            echo "::error::Unexpected Kaggle kernel status (expected COMPLETE): $STATUS_OUT"
             exit 1
           fi
 
