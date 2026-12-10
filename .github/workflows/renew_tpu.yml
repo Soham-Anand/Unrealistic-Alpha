@@ -1,0 +1,115 @@
+name: Auto-Renew Kaggle TPU Stage 1 Session
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_id:
+        description: "Kaggle TPU kernel slug (e.g. sohamprodigy/ua-tpu-stage1-pretrain)"
+        required: true
+        default: "sohamprodigy/ua-tpu-stage1-pretrain"
+        type: string
+      target_step:
+        description: "Final 0-indexed Stage 1 step (171660 for 90B tokens)"
+        required: true
+        default: "171660"
+        type: string
+  schedule:
+    - cron: "*/30 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kaggle-tpu-renewer
+  cancel-in-progress: false
+
+jobs:
+  check-and-renew:
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.AUTO_RENEW_TPU == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+      KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+      KERNEL_ID: ${{ inputs.kernel_id || 'sohamprodigy/ua-tpu-stage1-pretrain' }}
+      TARGET_STEP: ${{ inputs.target_step || '171660' }}
+    steps:
+      - name: Verify required secrets
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$KAGGLE_USERNAME" ] || [ -z "$KAGGLE_KEY" ]; then
+            echo "::error::Set HF_TOKEN, KAGGLE_USERNAME, and KAGGLE_KEY in Repo Secrets."
+            exit 1
+          fi
+
+      - name: Checkout Unrealistic-Alpha
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Kaggle & HF clients
+        run: python -m pip install -q kaggle huggingface-hub
+
+      - name: Check Kaggle status & HF step progress, renew if COMPLETE
+        run: |
+          STATUS_OUT=$(kaggle kernels status "$KERNEL_ID")
+          echo "$STATUS_OUT"
+
+          if echo "$STATUS_OUT" | grep -qE "RUNNING|QUEUED"; then
+            echo "Session is active; nothing to renew."
+            exit 0
+          fi
+
+          if echo "$STATUS_OUT" | grep -qE "ERROR|CANCELLED"; then
+            echo "::error::Circuit breaker: Kaggle kernel status is ERROR/CANCELLED. Inspect logs before renewing."
+            exit 1
+          fi
+
+          LATEST_STEP=$(python - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          refs = api.list_repo_refs("DoctorJhatka/unrealistic-alpha-450m", repo_type="model")
+          steps = []
+          for b in refs.branches:
+              if b.name.startswith("stage1-step-"):
+                  try:
+                      steps.append(int(b.name.removeprefix("stage1-step-")))
+                  except ValueError:
+                      pass
+          print(max(steps) if steps else -1)
+          PY
+          )
+          echo "Latest HF stage1 step: $LATEST_STEP (target: $TARGET_STEP)"
+          if [ "$LATEST_STEP" -ge "$TARGET_STEP" ]; then
+            echo "Stage 1 target step reached! Auto-renewal complete."
+            exit 0
+          fi
+
+          STAGE_DIR=$(mktemp -d)
+          cp notebooks/02_kaggle_tpu_v5e8_train.ipynb "$STAGE_DIR/"
+          python - <<PY
+          import json
+          from pathlib import Path
+          meta = {
+              "id": "${KERNEL_ID}",
+              "title": "${KERNEL_ID}".split("/")[-1],
+              "code_file": "02_kaggle_tpu_v5e8_train.ipynb",
+              "language": "python",
+              "kernel_type": "notebook",
+              "is_private": True,
+              "enable_gpu": False,
+              "enable_tpu": True,
+              "enable_internet": True,
+              "dataset_sources": [],
+              "competition_sources": [],
+              "kernel_sources": [],
+          }
+          Path("${STAGE_DIR}/kernel-metadata.json").write_text(json.dumps(meta, indent=2))
+          PY
+          kaggle kernels push -p "$STAGE_DIR" --accelerator TpuV5E8
