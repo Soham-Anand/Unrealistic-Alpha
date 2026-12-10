@@ -53,7 +53,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Kaggle & HF clients
-        run: python -m pip install -q kaggle huggingface-hub
+        run: python -m pip install -q kaggle six huggingface-hub
 
       - name: Check Kaggle status & HF step progress, renew if COMPLETE
         run: |
