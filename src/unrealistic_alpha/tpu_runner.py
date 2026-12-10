@@ -99,21 +99,52 @@ def pull_latest_branch_from_hub(repo_id: str, stage: str, checkpoint_dir: Path) 
     return latest_branch
 
 
-def push_checkpoint_branch(repo_id: str, branch_name: str, ckpt_path: Path) -> str:
-    """Create HF Hub branch if needed and upload checkpoint folder."""
+def _is_checkpoint_complete(ckpt_path: Path, is_final: bool = False, min_age_seconds: float = 45.0) -> bool:
+    """Ensure a checkpoint folder is finished writing before background HF upload."""
+    if not ckpt_path.exists() or not ckpt_path.is_dir():
+        return False
+    for child in ckpt_path.rglob("*"):
+        if ".tmp" in child.name or child.name.endswith(".partial"):
+            return False
+    if is_final:
+        return True
+    try:
+        age = time.time() - ckpt_path.stat().st_mtime
+        return age >= min_age_seconds
+    except OSError:
+        return False
+
+
+def push_checkpoint_branch(repo_id: str, branch_name: str, ckpt_path: Path, max_attempts: int = 3) -> str:
+    """Create HF Hub branch if needed and upload checkpoint folder with transient retry."""
     from huggingface_hub import HfApi
 
     api = HfApi(token=os.environ.get("HF_TOKEN"))
-    api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
-    api.create_branch(repo_id=repo_id, branch=branch_name, repo_type="model", exist_ok=True)
-    api.upload_folder(
-        folder_path=str(ckpt_path),
-        repo_id=repo_id,
-        repo_type="model",
-        revision=branch_name,
-        commit_message=f"Checkpoint {branch_name}",
-    )
+    for attempt in range(max_attempts):
+        try:
+            api.create_repo(repo_id=repo_id, repo_type="model", exist_ok=True)
+            api.create_branch(repo_id=repo_id, branch=branch_name, repo_type="model", exist_ok=True)
+            api.upload_folder(
+                folder_path=str(ckpt_path),
+                repo_id=repo_id,
+                repo_type="model",
+                revision=branch_name,
+                commit_message=f"Checkpoint {branch_name}",
+            )
+            return branch_name
+        except Exception:
+            if attempt == max_attempts - 1:
+                raise
+            time.sleep(5.0 * (attempt + 1))
     return branch_name
+
+
+def push_logs_branch(repo_id: str, stage: str, log_dir: Path) -> str | None:
+    """Upload TensorBoard event logs to a stage logs branch on HF Hub."""
+    if not log_dir.exists() or not any(log_dir.rglob("events.out.tfevents*")):
+        return None
+    branch_name = f"logs-{stage}"
+    return push_checkpoint_branch(repo_id=repo_id, branch_name=branch_name, ckpt_path=log_dir)
 
 
 def preflight_check(config_path: Path, hf_model_repo: str | None = None) -> None:
@@ -215,58 +246,86 @@ def run_with_auto_resume(
     in_flight: dict[Future[str], tuple[int, Path]] = {}
     graceful_sent = False
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        try:
-            while True:
-                ret = proc.poll()
-                now = time.monotonic()
+    def _handle_external_signal(signum: int, _frame: object) -> None:
+        nonlocal graceful_sent
+        if not graceful_sent and proc.poll() is None:
+            print(f"[runner] Received signal {signum}; forwarding SIGTERM for graceful checkpoint & upload.")
+            proc.send_signal(signal.SIGTERM)
+            graceful_sent = True
 
-                if now >= deadline and not graceful_sent and ret is None:
-                    print("[runner] Reached 8h30m budget; sending SIGTERM for graceful checkpoint & exit.")
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _handle_external_signal)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                while True:
+                    ret = proc.poll()
+                    now = time.monotonic()
+
+                    if now >= deadline and not graceful_sent and ret is None:
+                        print(f"[runner] Reached {max_runtime_minutes:.0f}m budget; sending SIGTERM for graceful checkpoint & exit.")
+                        proc.send_signal(signal.SIGTERM)
+                        graceful_sent = True
+
+                    # Harvest finished uploads
+                    done_futures = [f for f in in_flight if f.done()]
+                    for fut in done_futures:
+                        step, _ = in_flight.pop(fut)
+                        try:
+                            branch = fut.result()
+                            uploaded_steps.add(step)
+                            print(f"[hub] Pushed checkpoint branch {branch}")
+                        except Exception as exc:
+                            print(f"[hub] Failed upload for step {step}: {exc}", file=sys.stderr)
+
+                    # Enqueue any new completed checkpoints matching cadence (or final checkpoint on shutdown)
+                    ckpts = find_checkpoints(checkpoint_dir)
+                    latest_step = ckpts[-1][0] if ckpts else None
+                    for step, path in ckpts:
+                        if step in uploaded_steps or any(s == step for _, (s, _) in in_flight.items()):
+                            continue
+                        is_final = ret is not None and step == latest_step
+                        if not _is_checkpoint_complete(path, is_final=is_final):
+                            continue
+                        if hf_model_repo and (should_push_branch(step, tokens_per_step=tokens_per_step) or is_final):
+                            branch_name = f"{stage}-step-{step:07d}"
+                            fut = pool.submit(push_checkpoint_branch, hf_model_repo, branch_name, path)
+                            in_flight[fut] = (step, path)
+
+                    protected = {p for _, p in in_flight.values()}
+                    prune_old_checkpoints(checkpoint_dir, keep_last=keep_local, protected_paths=protected)
+
+                    if ret is not None and not in_flight:
+                        if ret != 0:
+                            print(
+                                f"[runner] Levanter exited with non-zero code {ret}. "
+                                f"Check stderr above for CLI/config/TPU details.",
+                                file=sys.stderr,
+                            )
+                        return ret
+
+                    time.sleep(poll_interval_seconds)
+            except KeyboardInterrupt:
+                print("[runner] Interrupted; sending SIGTERM to Levanter and waiting for checkpoint...", file=sys.stderr)
+                if proc.poll() is None:
                     proc.send_signal(signal.SIGTERM)
-                    graceful_sent = True
-
-                # Harvest finished uploads
-                done_futures = [f for f in in_flight if f.done()]
-                for fut in done_futures:
-                    step, _ = in_flight.pop(fut)
                     try:
-                        branch = fut.result()
-                        uploaded_steps.add(step)
-                        print(f"[hub] Pushed checkpoint branch {branch}")
-                    except Exception as exc:
-                        print(f"[hub] Failed upload for step {step}: {exc}", file=sys.stderr)
-
-                # Enqueue any new checkpoints matching cadence (or final checkpoint on shutdown)
+                        proc.wait(timeout=180)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
                 ckpts = find_checkpoints(checkpoint_dir)
-                latest_step = ckpts[-1][0] if ckpts else None
-                for step, path in ckpts:
-                    if step in uploaded_steps or any(s == step for _, (s, _) in in_flight.items()):
-                        continue
-                    is_final = ret is not None and step == latest_step
-                    if hf_model_repo and (should_push_branch(step, tokens_per_step=tokens_per_step) or is_final):
-                        branch_name = f"{stage}-step-{step:07d}"
-                        fut = pool.submit(push_checkpoint_branch, hf_model_repo, branch_name, path)
-                        in_flight[fut] = (step, path)
-
-                protected = {p for _, p in in_flight.values()}
-                prune_old_checkpoints(checkpoint_dir, keep_last=keep_local, protected_paths=protected)
-
-                if ret is not None and not in_flight:
-                    if ret != 0:
-                        print(
-                            f"[runner] Levanter exited with non-zero code {ret}. "
-                            f"Check stderr above for CLI/config/TPU details.",
-                            file=sys.stderr,
-                        )
-                    return ret
-
-                time.sleep(poll_interval_seconds)
-        except KeyboardInterrupt:
-            print("[runner] Interrupted; terminating Levanter...", file=sys.stderr)
-            if proc.poll() is None:
-                proc.terminate()
-            return 130
+                if hf_model_repo and ckpts:
+                    last_step, last_path = ckpts[-1]
+                    if last_step not in uploaded_steps:
+                        try:
+                            branch = push_checkpoint_branch(hf_model_repo, f"{stage}-step-{last_step:07d}", last_path)
+                            print(f"[hub] Emergency-pushed checkpoint branch {branch}")
+                        except Exception as exc:
+                            print(f"[hub] Emergency upload failed for step {last_step}: {exc}", file=sys.stderr)
+                return 130
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def main() -> None:

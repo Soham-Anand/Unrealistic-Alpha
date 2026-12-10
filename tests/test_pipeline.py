@@ -834,6 +834,20 @@ def test_queue_planner_and_circuit_breaker() -> None:
     audit_yaml = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "audit_licenses.yml").read_text(encoding="utf-8"))
     assert "audit" in audit_yaml["jobs"] and "summarize" in audit_yaml["jobs"]
 
+    renew_yaml = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "renew_tpu.yml").read_text(encoding="utf-8"))
+    assert "check-and-renew" in renew_yaml["jobs"]
+
+    from unrealistic_alpha.tpu_runner import _is_checkpoint_complete
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "step-10"
+        p.mkdir()
+        (p / "part.tmp").write_text("x", encoding="utf-8")
+        assert not _is_checkpoint_complete(p, is_final=True)
+        (p / "part.tmp").unlink()
+        assert _is_checkpoint_complete(p, is_final=True)
+
     from unrealistic_alpha.license_audit import audit_shard_record
 
     ok_rec, reason_ok = audit_shard_record({"text": "Hello world", "source": "dpi_non_sa", "license": "CC-BY-4.0"}, "s.jsonl.zst", 1)
