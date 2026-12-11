@@ -837,7 +837,16 @@ def test_queue_planner_and_circuit_breaker() -> None:
     renew_yaml = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "renew_tpu.yml").read_text(encoding="utf-8"))
     assert "check-and-renew" in renew_yaml["jobs"]
 
-    from unrealistic_alpha.tpu_runner import _is_checkpoint_complete
+    from unrealistic_alpha.tpu_runner import (
+        _is_checkpoint_complete,
+        compute_chunk_plan,
+        current_resume_state_step,
+        expand_url_braces,
+        select_active_chunk,
+        write_chunk_config,
+    )
+    import hashlib
+    import threading
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
@@ -847,6 +856,84 @@ def test_queue_planner_and_circuit_breaker() -> None:
         assert not _is_checkpoint_complete(p, is_final=True)
         (p / "part.tmp").unlink()
         assert _is_checkpoint_complete(p, is_final=True)
+        assert current_resume_state_step(Path(td)) == 11
+
+        assert current_resume_state_step(Path(td) / "missing") == 0
+
+        s1_urls = expand_url_braces("hf://datasets/DoctorJhatka/unrealistic-alpha-60b/stage1/stage1_shard_{00000..00224}.jsonl.zst")
+        assert len(s1_urls) == 225
+        assert s1_urls[0].endswith("stage1_shard_00000.jsonl.zst")
+        assert s1_urls[-1].endswith("stage1_shard_00224.jsonl.zst")
+
+        s1_chunks = compute_chunk_plan(
+            ["hf://datasets/DoctorJhatka/unrealistic-alpha-60b/stage1/stage1_shard_{00000..00224}.jsonl.zst"],
+            total_train_steps=171661,
+            shards_per_chunk=3,
+            base_seed=42,
+        )
+        assert len(s1_chunks) == 75
+        assert s1_chunks[0].start_step == 0 and len(s1_chunks[0].urls) == 3 and s1_chunks[0].data_seed == 42
+        assert s1_chunks[1].start_step == s1_chunks[0].end_step and s1_chunks[1].data_seed == 43
+        assert s1_chunks[-1].end_step == 171661
+        assert select_active_chunk(s1_chunks, 0) == s1_chunks[0]
+        assert select_active_chunk(s1_chunks, s1_chunks[0].end_step) == s1_chunks[1]
+        assert select_active_chunk(s1_chunks, 171661) is None
+
+        s2_chunks = compute_chunk_plan(
+            ["hf://datasets/DoctorJhatka/unrealistic-alpha-60b/stage2/stage2_shard_{00000..00031}.jsonl.zst"],
+            total_train_steps=19073,
+            shards_per_chunk=4,
+            base_seed=1337,
+        )
+        assert len(s2_chunks) == 8
+        assert s2_chunks[-1].end_step == 19073
+
+        base_s1 = yaml.safe_load((REPO_ROOT / "configs" / "stage1_pretrain.yaml").read_text(encoding="utf-8"))
+        chunk_yaml = write_chunk_config(base_s1, s1_chunks[2], Path("/tmp/ua_cache/c2"), Path(td) / "chunk_2.yaml")
+        parsed_chunk = yaml.safe_load(chunk_yaml.read_text(encoding="utf-8"))
+        assert parsed_chunk["data"]["cache_dir"] == "/tmp/ua_cache/c2"
+        assert parsed_chunk["data"]["components"]["main"]["source"]["train_urls"] == list(s1_chunks[2].urls)
+        assert parsed_chunk["data_seed"] == 44
+        assert parsed_chunk["trainer"]["num_train_steps"] == 171661
+
+        cmd_sess = build_levanter_command(
+            chunk_yaml,
+            Path(td),
+            stop_after_step=s1_chunks[2].end_step,
+            deadline_epoch=12345.0,
+        )
+        assert "unrealistic_alpha.levanter_session" in cmd_sess
+        assert "--stop-after-step" in cmd_sess and str(s1_chunks[2].end_step) in cmd_sess
+
+    # Verify graceful session step-cap / SIGTERM wrapper cleanly terminates the loop
+    from unrealistic_alpha.levanter_session import parse_session_args, wrap_training_steps
+
+    sess_args, rem_args = parse_session_args(["--stop-after-step", "5", "--deadline-epoch", "999", "--config_path", "a.yaml"])
+    assert sess_args.stop_after_step == 5 and sess_args.deadline_epoch == 999.0 and rem_args == ["--config_path", "a.yaml"]
+
+    def _fake_steps(_self, state, _loader):
+        for s in range(state, 20):
+            yield SimpleNamespace(step=s, state=SimpleNamespace(step=s + 1))
+
+    stop_ev = threading.Event()
+    wrapped_cap = wrap_training_steps(_fake_steps, stop_ev, stop_after_step=4)
+    seen_cap = [info.step for info in wrapped_cap(None, 0, None)]
+    assert seen_cap == [0, 1, 2, 3]
+
+    stop_sig = threading.Event()
+    wrapped_sig = wrap_training_steps(_fake_steps, stop_sig, stop_after_step=100)
+    seen_sig = []
+    for info in wrapped_sig(None, 10, None):
+        seen_sig.append(info.step)
+        if info.step == 11:
+            stop_sig.set()
+    assert seen_sig == [10, 11]
+
+    # Verify locked config SHA256s in reproducibility_lock.json still match
+    lock = json.loads((REPO_ROOT / "configs" / "reproducibility_lock.json").read_text(encoding="utf-8"))
+    for rel_path, expected_sha in lock["config_sha256"].items():
+        actual_sha = hashlib.sha256((REPO_ROOT / rel_path).read_bytes()).hexdigest()
+        assert actual_sha == expected_sha, f"Hash drift on {rel_path}"
 
     from unrealistic_alpha.license_audit import audit_shard_record
 
