@@ -13,6 +13,11 @@ on:
         required: true
         default: "171660"
         type: string
+      force_retry_after_error:
+        description: "Manual dispatch only: bypass ERROR/CANCELLED circuit breaker after fixing a bug"
+        required: true
+        default: false
+        type: boolean
   schedule:
     - cron: "*/30 * * * *"
 
@@ -34,6 +39,7 @@ jobs:
       KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
       KERNEL_ID: ${{ inputs.kernel_id || 'sohamprodigy/ua-tpu-stage1-pretrain' }}
       TARGET_STEP: ${{ inputs.target_step || '171660' }}
+      FORCE_RETRY: ${{ github.event_name == 'workflow_dispatch' && inputs.force_retry_after_error == true && 'true' || 'false' }}
     steps:
       - name: Verify required secrets
         run: |
@@ -76,11 +82,13 @@ jobs:
           fi
 
           if echo "$STATUS_OUT" | grep -qE "ERROR|CANCELLED"; then
-            echo "::error::Circuit breaker: Kaggle kernel status is ERROR/CANCELLED. Inspect logs before renewing."
-            exit 1
-          fi
-
-          if ! echo "$STATUS_OUT" | grep -q "COMPLETE"; then
+            if [ "$FORCE_RETRY" = "true" ]; then
+              echo "::warning::Bypassing ERROR/CANCELLED circuit breaker per manual force_retry_after_error=true."
+            else
+              echo "::error::Circuit breaker: Kaggle kernel status is ERROR/CANCELLED. Inspect logs before renewing."
+              exit 1
+            fi
+          elif ! echo "$STATUS_OUT" | grep -q "COMPLETE"; then
             echo "::error::Unexpected Kaggle kernel status (expected COMPLETE): $STATUS_OUT"
             exit 1
           fi
