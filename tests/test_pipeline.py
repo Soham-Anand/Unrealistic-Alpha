@@ -836,6 +836,8 @@ def test_queue_planner_and_circuit_breaker() -> None:
 
     renew_yaml = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "renew_tpu.yml").read_text(encoding="utf-8"))
     assert "check-and-renew" in renew_yaml["jobs"]
+    assert renew_yaml["permissions"]["actions"] == "write"
+    assert renew_yaml["jobs"]["check-and-renew"]["timeout-minutes"] == 350
 
     from unrealistic_alpha.tpu_runner import (
         _is_checkpoint_complete,
@@ -943,3 +945,139 @@ def test_queue_planner_and_circuit_breaker() -> None:
     assert not bad_rec and "invalid_license" in reason_bad
     dual_rec, _ = audit_shard_record({"text": "def f(): return 1", "source": "stackv2_broad", "license": "MIT, GPL-3.0"}, "s.jsonl.zst", 3)
     assert dual_rec
+
+
+def test_tpu_watchdog_queue_to_running_and_self_chain(tmp_path: Path) -> None:
+    import struct
+    from unrealistic_alpha.tpu_watchdog import (
+        classify_kaggle_status,
+        dispatch_next_watchdog_wave,
+        normalize_kaggle_env,
+        parse_tfevents_scalars,
+        run_watchdog,
+    )
+
+    resolved_kgat = normalize_kaggle_env({"KAGGLE_USERNAME": "u", "KAGGLE_KEY": "KGAT_abc123"})
+    assert resolved_kgat["KAGGLE_API_TOKEN"] == "KGAT_abc123"
+    assert "KAGGLE_KEY" not in resolved_kgat and "KAGGLE_USERNAME" not in resolved_kgat
+
+    assert classify_kaggle_status('sohamprodigy/k has status "KernelWorkerStatus.QUEUED"') == "QUEUED"
+    assert classify_kaggle_status('sohamprodigy/k has status "KernelWorkerStatus.RUNNING"') == "RUNNING"
+
+    # Synthetic TFRecord scalar encoding check
+    tag_bytes = b"eval/loss"
+    val_proto = b"\x0a" + bytes([len(tag_bytes)]) + tag_bytes + b"\x15" + struct.pack("<f", 2.61)
+    summary_proto = b"\x0a" + bytes([len(val_proto)]) + val_proto
+    event_proto = b"\x10\xe8\x07" + b"\x2a" + bytes([len(summary_proto)]) + summary_proto  # step=1000
+    tfrec = struct.pack("<Q", len(event_proto)) + b"\x00\x00\x00\x00" + event_proto + b"\x00\x00\x00\x00"
+    parsed_tb = parse_tfevents_scalars(tfrec, tags={"eval/loss"})
+    assert len(parsed_tb["eval/loss"]) == 1 and abs(parsed_tb["eval/loss"][0][1] - 2.61) < 1e-4
+
+    # Check notebook stage2 replacement cleanly preserves valid notebook JSON
+    nb_src = (REPO_ROOT / "notebooks" / "02_kaggle_tpu_v5e8_train.ipynb").read_text(encoding="utf-8")
+    assert 'STAGE_MODE = \\"stage1\\"' in nb_src
+    rewritten_s2 = nb_src.replace('STAGE_MODE = \\"stage1\\"', 'STAGE_MODE = \\"stage2\\"', 1)
+    nbformat.validate(nbformat.reads(rewritten_s2, as_version=4))
+
+    # until_running: COMPLETE -> push -> stale COMPLETE lag -> QUEUED -> RUNNING -> exit 0
+    states = iter(["COMPLETE", "COMPLETE", "QUEUED", "QUEUED", "RUNNING"])
+    now_t = [0.0]
+    pushes: list[str] = []
+    summary_file = tmp_path / "summary.md"
+
+    def _clock() -> float:
+        return now_t[0]
+
+    def _sleep(sec: float) -> None:
+        now_t[0] += sec
+
+    res_run = run_watchdog(
+        kernel_id="sohamprodigy/ua-tpu-stage1-pretrain",
+        stage_mode="stage1",
+        target_step_override=171660,
+        watch_mode="until_running",
+        auto_chain=False,
+        max_watch_minutes=60.0,
+        poll_interval_seconds=10.0,
+        summary_path=summary_file,
+        status_fn=lambda _: (next(states), "ok"),
+        push_fn=lambda kid, _nb, st: (pushes.append(f"{kid}:{st}"), "pushed")[1],
+        hf_fn=lambda st, tgt, _tb: {
+            "stage": st,
+            "latest_step": 8176,
+            "target_step": tgt,
+            "pct": 4.76,
+            "tokens_b": 4.29,
+            "target_tokens_b": 90.0,
+            "eval_loss": 2.75,
+        },
+        clock=_clock,
+        sleeper=_sleep,
+    )
+    assert res_run["action"] == "reached_running"
+    assert len(pushes) == 1  # cooldown prevented double-push during stale COMPLETE poll
+    assert "reached_running" in summary_file.read_text(encoding="utf-8")
+
+    # continuous mode: self-chains when max_watch_minutes elapses while still QUEUED/RUNNING
+    cont_t = [0.0]
+    dispatched: list[dict[str, Any]] = []
+
+    def _fake_opener(req):
+        dispatched.append(json.loads(req.data.decode("utf-8")))
+
+        class _Resp:
+            status = 204
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                return None
+
+        return _Resp()
+
+    res_chain = run_watchdog(
+        kernel_id="sohamprodigy/ua-tpu-stage1-pretrain",
+        stage_mode="stage1",
+        target_step_override=171660,
+        watch_mode="continuous",
+        auto_chain=True,
+        max_waves=5,
+        max_watch_minutes=0.5,
+        poll_interval_seconds=15.0,
+        github_repo="Soham-Anand/Unrealistic-Alpha",
+        gh_token="tok",
+        status_fn=lambda _: ("QUEUED", "KernelWorkerStatus.QUEUED"),
+        push_fn=lambda *_args: "unexpected",
+        hf_fn=lambda st, tgt, _tb: {
+            "stage": st,
+            "latest_step": 8176,
+            "target_step": tgt,
+            "pct": 4.76,
+            "tokens_b": 4.29,
+            "target_tokens_b": 90.0,
+        },
+        dispatch_fn=lambda **kw: dispatch_next_watchdog_wave(opener=_fake_opener, **kw),
+        clock=lambda: cont_t[0],
+        sleeper=lambda s: cont_t.__setitem__(0, cont_t[0] + s),
+    )
+    assert res_chain["action"] == "watch_window_elapsed"
+    assert res_chain["chain_result"]["remaining_max_waves"] == 4
+    assert dispatched[0]["inputs"]["max_waves"] == "4"
+    assert dispatched[0]["inputs"]["force_retry_after_error"] is False
+
+    # Circuit breaker halts on ERROR when force_retry_after_error=False
+    try:
+        run_watchdog(
+            kernel_id="sohamprodigy/ua-tpu-stage1-pretrain",
+            stage_mode="stage1",
+            target_step_override=171660,
+            watch_mode="once",
+            force_retry_after_error=False,
+            status_fn=lambda _: ("ERROR", "KernelWorkerStatus.ERROR"),
+            push_fn=lambda *_args: "never",
+            hf_fn=lambda st, tgt, _tb: {"stage": st, "latest_step": 8176, "target_step": tgt, "pct": 4.76, "tokens_b": 4.29, "target_tokens_b": 90.0},
+        )
+        raise AssertionError("Expected RuntimeError circuit breaker")
+    except RuntimeError as exc:
+        assert "Circuit breaker" in str(exc)
