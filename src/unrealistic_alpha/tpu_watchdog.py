@@ -37,7 +37,7 @@ def normalize_kaggle_env(env: dict[str, str] | None = None) -> dict[str, str]:
 def classify_kaggle_status(status_output: str) -> str:
     """Normalize ``kaggle kernels status`` output into a canonical state token."""
     upper = status_output.upper()
-    for state in ("RUNNING", "QUEUED", "COMPLETE", "ERROR", "CANCELLED"):
+    for state in ("RUNNING", "QUEUED", "COMPLETE", "ERROR", "CANCEL_ACKNOWLEDGED", "CANCELLED"):
         if state in upper:
             return state
     return "UNKNOWN"
@@ -494,7 +494,7 @@ def run_watchdog(
             print(f"[{_ts_utc()}] Stage {stage} reached target step {latest_step} (>= {target_step})!", flush=True)
             break
 
-        if kaggle_state in ("ERROR", "CANCELLED"):
+        if kaggle_state in ("ERROR", "CANCELLED", "CANCEL_ACKNOWLEDGED"):
             if poll_idx == 1 and force_retry_after_error:
                 print(
                     f"[{_ts_utc()}] Bypassing circuit breaker ({kaggle_state}) per manual force_retry_after_error=true.",

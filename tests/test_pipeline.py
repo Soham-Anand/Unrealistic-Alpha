@@ -963,6 +963,7 @@ def test_tpu_watchdog_queue_to_running_and_self_chain(tmp_path: Path) -> None:
 
     assert classify_kaggle_status('sohamprodigy/k has status "KernelWorkerStatus.QUEUED"') == "QUEUED"
     assert classify_kaggle_status('sohamprodigy/k has status "KernelWorkerStatus.RUNNING"') == "RUNNING"
+    assert classify_kaggle_status('sohamprodigy/k has status "KernelWorkerStatus.CANCEL_ACKNOWLEDGED"') == "CANCEL_ACKNOWLEDGED"
 
     # Synthetic TFRecord scalar encoding check
     tag_bytes = b"eval/loss"
